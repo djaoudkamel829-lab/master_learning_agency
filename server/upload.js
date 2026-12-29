@@ -5,7 +5,9 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const multer = require('multer');
 
-const UPLOADS_DIR = path.resolve(__dirname, '..', 'uploads');
+const UPLOADS_DIR = process.env.VERCEL
+  ? '/tmp/mla-uploads'
+  : path.resolve(__dirname, '..', 'uploads');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
 const ALLOWED_EXT_MAP = {

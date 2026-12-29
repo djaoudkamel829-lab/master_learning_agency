@@ -6,7 +6,8 @@ const { DatabaseSync } = require('node:sqlite');
 const { hashPassword } = require('./auth');
 const { safeJsonParse } = require('./utils');
 
-const DATA_DIR = path.resolve(__dirname, '..', 'data');
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const DATA_DIR = IS_VERCEL ? '/tmp/mla-data' : path.resolve(__dirname, '..', 'data');
 const DB_PATH = path.join(DATA_DIR, 'mla.sqlite');
 
 const DEFAULT_SETTINGS = {

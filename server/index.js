@@ -100,8 +100,14 @@ function purgeExpiredSessions() {
   }
 }
 purgeExpiredSessions();
-setInterval(purgeExpiredSessions, 60 * 60 * 1000).unref?.();
+if (!process.env.VERCEL) {
+  setInterval(purgeExpiredSessions, 60 * 60 * 1000).unref?.();
+}
 
-app.listen(PORT, '127.0.0.1', () => {
-  console.log(`MASTER LEARNING AGENCY running on http://localhost:${PORT}`);
-});
+if (require.main === module) {
+  app.listen(PORT, '127.0.0.1', () => {
+    console.log(`MASTER LEARNING AGENCY running on http://localhost:${PORT}`);
+  });
+}
+
+module.exports = app;

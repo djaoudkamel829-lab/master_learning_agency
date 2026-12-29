@@ -37,7 +37,7 @@ function hashToken(token) {
   return crypto.createHash('sha256').update(String(token)).digest('hex');
 }
 
-function createSession(db, userId, req) {
+async function createSession(db, userId, req) {
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashToken(rawToken);
   const now = new Date();
@@ -45,10 +45,11 @@ function createSession(db, userId, req) {
   const userAgent = String(req?.headers?.['user-agent'] || '').slice(0, 250);
   const ip = req ? getClientIp(req) : '';
 
-  db.prepare(`
+  await db.run(
+    `
     INSERT INTO sessions (user_id, token_hash, user_agent, ip_address, expires_at, created_at, last_used_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(
+  `,
     userId,
     tokenHash,
     userAgent,
@@ -97,34 +98,42 @@ function sanitizeUser(row) {
 }
 
 function attachUser(db) {
-  return (req, _res, next) => {
-    req.user = null;
-    req.sessionTokenHash = null;
-    const rawToken = req.cookies?.[SESSION_COOKIE_NAME];
-    if (!rawToken || typeof rawToken !== 'string' || rawToken.length < 32) {
-      return next();
-    }
-
-    const tokenHash = hashToken(rawToken);
-    const nowIso = new Date().toISOString();
-    const row = db.prepare(`
-      SELECT u.*, s.id AS session_id, s.expires_at
-      FROM sessions s
-      JOIN users u ON u.id = s.user_id
-      WHERE s.token_hash = ? AND s.expires_at > ?
-    `).get(tokenHash, nowIso);
-
-    if (row && row.is_active) {
-      req.user = sanitizeUser(row);
-      req.sessionTokenHash = tokenHash;
-      req.sessionId = row.session_id;
-      try {
-        db.prepare('UPDATE sessions SET last_used_at = ? WHERE id = ?').run(nowIso, row.session_id);
-      } catch {
-        // non-fatal
+  return async (req, _res, next) => {
+    try {
+      req.user = null;
+      req.sessionTokenHash = null;
+      const rawToken = req.cookies?.[SESSION_COOKIE_NAME];
+      if (!rawToken || typeof rawToken !== 'string' || rawToken.length < 32) {
+        return next();
       }
+
+      const tokenHash = hashToken(rawToken);
+      const nowIso = new Date().toISOString();
+      const row = await db.get(
+        `
+        SELECT u.*, s.id AS session_id, s.expires_at
+        FROM sessions s
+        JOIN users u ON u.id = s.user_id
+        WHERE s.token_hash = ? AND s.expires_at > ?
+      `,
+        tokenHash,
+        nowIso
+      );
+
+      if (row && row.is_active) {
+        req.user = sanitizeUser(row);
+        req.sessionTokenHash = tokenHash;
+        req.sessionId = row.session_id;
+        try {
+          await db.run('UPDATE sessions SET last_used_at = ? WHERE id = ?', nowIso, row.session_id);
+        } catch {
+          // non-fatal
+        }
+      }
+      next();
+    } catch (err) {
+      next(err);
     }
-    next();
   };
 }
 
@@ -219,12 +228,13 @@ function csrfOriginCheck(req, res, next) {
   return res.status(403).json({ error: 'Origine de requête non autorisée.' });
 }
 
-function logAudit(db, { user = null, email = '', action, entityType = '', entityId = '', details = '', req = null }) {
+async function logAudit(db, { user = null, email = '', action, entityType = '', entityId = '', details = '', req = null }) {
   try {
-    db.prepare(`
+    await db.run(
+      `
       INSERT INTO audit_logs (user_id, user_email, action, entity_type, entity_id, details, ip_address, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+    `,
       user?.id || null,
       user?.email || email || '',
       String(action || '').slice(0, 120),

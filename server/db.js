@@ -2,13 +2,37 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { DatabaseSync } = require('node:sqlite');
 const { hashPassword } = require('./auth');
 const { safeJsonParse } = require('./utils');
 
 const IS_VERCEL = Boolean(process.env.VERCEL);
+const IS_POSTGRES = Boolean(process.env.DATABASE_URL);
 const DATA_DIR = IS_VERCEL ? '/tmp/mla-data' : path.resolve(__dirname, '..', 'data');
 const DB_PATH = path.join(DATA_DIR, 'mla.sqlite');
+
+function toPgSql(sql) {
+  let index = 0;
+  let inSingleQuote = false;
+  let out = '';
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i];
+    if (ch === "'") {
+      if (inSingleQuote && sql[i + 1] === "'") {
+        out += "''";
+        i += 1;
+        continue;
+      }
+      inSingleQuote = !inSingleQuote;
+      out += ch;
+    } else if (ch === '?' && !inSingleQuote) {
+      index += 1;
+      out += `$${index}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
 
 const DEFAULT_SETTINGS = {
   agency_name: 'MASTER LEARNING AGENCY',
@@ -466,17 +490,66 @@ const SEED_FAQS = [
   },
 ];
 
-function createDatabase() {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const db = new DatabaseSync(DB_PATH);
+async function createDatabase() {
+  let db;
+  if (IS_POSTGRES) {
+    const { Pool } = require('@neondatabase/serverless');
+    const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+    db = {
+      isPostgres: true,
+      async get(sql, ...params) {
+        const res = await pool.query(toPgSql(sql), params);
+        return res.rows[0];
+      },
+      async all(sql, ...params) {
+        const res = await pool.query(toPgSql(sql), params);
+        return res.rows;
+      },
+      async run(sql, ...params) {
+        let pgSql = toPgSql(sql);
+        if (/^\s*INSERT\b/i.test(pgSql) && !/\bINTO\s+kv_store\b/i.test(pgSql) && !/\bRETURNING\b/i.test(pgSql)) {
+          pgSql += ' RETURNING id';
+        }
+        const res = await pool.query(pgSql, params);
+        return {
+          lastInsertRowid: res.rows[0]?.id ?? null,
+          changes: res.rowCount || 0,
+        };
+      },
+      async exec(sql) {
+        await pool.query(sql);
+      },
+    };
+  } else {
+    const { DatabaseSync } = require('node:sqlite');
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const rawDb = new DatabaseSync(DB_PATH);
+    rawDb.exec('PRAGMA journal_mode = WAL;');
+    rawDb.exec('PRAGMA foreign_keys = ON;');
+    rawDb.exec('PRAGMA busy_timeout = 5000;');
+    db = {
+      isPostgres: false,
+      async get(sql, ...params) {
+        return rawDb.prepare(sql).get(...params);
+      },
+      async all(sql, ...params) {
+        return rawDb.prepare(sql).all(...params);
+      },
+      async run(sql, ...params) {
+        return rawDb.prepare(sql).run(...params);
+      },
+      async exec(sql) {
+        rawDb.exec(sql);
+      },
+    };
+  }
 
-  db.exec('PRAGMA journal_mode = WAL;');
-  db.exec('PRAGMA foreign_keys = ON;');
-  db.exec('PRAGMA busy_timeout = 5000;');
+  const pk = IS_POSTGRES ? 'SERIAL PRIMARY KEY' : 'INTEGER PRIMARY KEY AUTOINCREMENT';
+  const numType = IS_POSTGRES ? 'DOUBLE PRECISION' : 'REAL';
 
-  db.exec(`
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       name TEXT NOT NULL,
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
@@ -490,7 +563,7 @@ function createDatabase() {
     );
 
     CREATE TABLE IF NOT EXISTS sessions (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       user_id INTEGER NOT NULL,
       token_hash TEXT NOT NULL UNIQUE,
       user_agent TEXT NOT NULL DEFAULT '',
@@ -504,7 +577,7 @@ function createDatabase() {
     CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 
     CREATE TABLE IF NOT EXISTS categories (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       name TEXT NOT NULL,
       slug TEXT NOT NULL UNIQUE,
       description TEXT NOT NULL DEFAULT '',
@@ -516,7 +589,7 @@ function createDatabase() {
     );
 
     CREATE TABLE IF NOT EXISTS services (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       category_id INTEGER,
       title TEXT NOT NULL,
       slug TEXT NOT NULL UNIQUE,
@@ -529,7 +602,7 @@ function createDatabase() {
       duration TEXT NOT NULL DEFAULT '',
       format TEXT NOT NULL DEFAULT '',
       level TEXT NOT NULL DEFAULT '',
-      price REAL,
+      price ${numType},
       price_mode TEXT NOT NULL DEFAULT 'quote' CHECK (price_mode IN ('quote', 'fixed', 'from')),
       price_label TEXT NOT NULL DEFAULT '',
       next_session TEXT NOT NULL DEFAULT '',
@@ -547,7 +620,7 @@ function createDatabase() {
     CREATE INDEX IF NOT EXISTS idx_services_active ON services(is_active);
 
     CREATE TABLE IF NOT EXISTS service_requests (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       reference TEXT NOT NULL UNIQUE,
       service_id INTEGER,
       service_title TEXT NOT NULL,
@@ -559,7 +632,7 @@ function createDatabase() {
       preferred_format TEXT NOT NULL DEFAULT '',
       participants INTEGER NOT NULL DEFAULT 1,
       message TEXT NOT NULL DEFAULT '',
-      quoted_price REAL,
+      quoted_price ${numType},
       status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'in_review', 'quoted', 'confirmed', 'completed', 'cancelled')),
       admin_notes TEXT NOT NULL DEFAULT '',
       client_response TEXT NOT NULL DEFAULT '',
@@ -573,7 +646,7 @@ function createDatabase() {
     CREATE INDEX IF NOT EXISTS idx_requests_created ON service_requests(created_at);
 
     CREATE TABLE IF NOT EXISTS contact_messages (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       full_name TEXT NOT NULL,
       email TEXT NOT NULL,
       phone TEXT NOT NULL DEFAULT '',
@@ -584,7 +657,7 @@ function createDatabase() {
     );
 
     CREATE TABLE IF NOT EXISTS testimonials (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       author_name TEXT NOT NULL,
       author_role TEXT NOT NULL DEFAULT '',
       organization TEXT NOT NULL DEFAULT '',
@@ -597,7 +670,7 @@ function createDatabase() {
     );
 
     CREATE TABLE IF NOT EXISTS faqs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       question TEXT NOT NULL,
       answer TEXT NOT NULL,
       is_active INTEGER NOT NULL DEFAULT 1,
@@ -612,7 +685,7 @@ function createDatabase() {
     );
 
     CREATE TABLE IF NOT EXISTS page_views (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       path TEXT NOT NULL,
       service_id INTEGER,
       visitor_hash TEXT NOT NULL,
@@ -622,7 +695,7 @@ function createDatabase() {
     CREATE INDEX IF NOT EXISTS idx_views_service ON page_views(service_id);
 
     CREATE TABLE IF NOT EXISTS audit_logs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       user_id INTEGER,
       user_email TEXT NOT NULL DEFAULT '',
       action TEXT NOT NULL,
@@ -635,47 +708,53 @@ function createDatabase() {
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);
   `);
 
-  seedInitialData(db);
+  await seedInitialData(db);
   return db;
 }
 
-function getKv(db, key, fallback) {
-  const row = db.prepare('SELECT value_json FROM kv_store WHERE key = ?').get(key);
+async function getKv(db, key, fallback) {
+  const row = await db.get('SELECT value_json FROM kv_store WHERE key = ?', key);
   if (!row) return fallback;
   return safeJsonParse(row.value_json, fallback);
 }
 
-function setKv(db, key, value) {
+async function setKv(db, key, value) {
   const now = new Date().toISOString();
-  db.prepare(`
+  await db.run(
+    `
     INSERT INTO kv_store (key, value_json, updated_at)
     VALUES (?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
-  `).run(key, JSON.stringify(value), now);
+  `,
+    key,
+    JSON.stringify(value),
+    now
+  );
 }
 
-function seedInitialData(db) {
+async function seedInitialData(db) {
   const now = new Date().toISOString();
 
   // Settings & content defaults (only if missing)
-  if (!db.prepare('SELECT key FROM kv_store WHERE key = ?').get('settings')) {
-    setKv(db, 'settings', DEFAULT_SETTINGS);
+  if (!(await db.get('SELECT key FROM kv_store WHERE key = ?', 'settings'))) {
+    await setKv(db, 'settings', DEFAULT_SETTINGS);
   }
-  if (!db.prepare('SELECT key FROM kv_store WHERE key = ?').get('content')) {
-    setKv(db, 'content', DEFAULT_CONTENT);
+  if (!(await db.get('SELECT key FROM kv_store WHERE key = ?', 'content'))) {
+    await setKv(db, 'content', DEFAULT_CONTENT);
   }
 
   // Initial admin account (only if no admin exists)
-  const adminCount = db.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'ADMIN'").get().count;
-  if (adminCount === 0) {
+  const adminCountRow = await db.get("SELECT COUNT(*) AS count FROM users WHERE role = 'ADMIN'");
+  if (Number(adminCountRow?.count || 0) === 0) {
     const adminEmail = (process.env.ADMIN_EMAIL || 'admin@masterlearning.agency').trim().toLowerCase();
     const adminPass = process.env.ADMIN_PASSWORD || 'MLA@2026!Admin';
     const isCustomPass = Boolean(process.env.ADMIN_PASSWORD);
 
-    db.prepare(`
+    await db.run(
+      `
       INSERT INTO users (name, email, password_hash, role, phone, organization, is_active, must_change_password, created_at, updated_at)
       VALUES (?, ?, ?, 'ADMIN', '', 'MASTER LEARNING AGENCY', 1, ?, ?, ?)
-    `).run(
+    `,
       'Administrateur',
       adminEmail,
       hashPassword(adminPass),
@@ -686,33 +765,39 @@ function seedInitialData(db) {
   }
 
   // Seed categories only when table is empty
-  const catCount = db.prepare('SELECT COUNT(*) AS count FROM categories').get().count;
-  if (catCount === 0) {
-    const insertCat = db.prepare(`
-      INSERT INTO categories (name, slug, description, image_url, sort_order, is_active, created_at, updated_at)
-      VALUES (?, ?, ?, '', ?, 1, ?, ?)
-    `);
+  const catCountRow = await db.get('SELECT COUNT(*) AS count FROM categories');
+  if (Number(catCountRow?.count || 0) === 0) {
     for (const c of SEED_CATEGORIES) {
-      insertCat.run(c.name, c.slug, c.description, c.sort_order, now, now);
+      await db.run(
+        `
+        INSERT INTO categories (name, slug, description, image_url, sort_order, is_active, created_at, updated_at)
+        VALUES (?, ?, ?, '', ?, 1, ?, ?)
+      `,
+        c.name,
+        c.slug,
+        c.description,
+        c.sort_order,
+        now,
+        now
+      );
     }
   }
 
   // Seed services only when table is empty
-  const svcCount = db.prepare('SELECT COUNT(*) AS count FROM services').get().count;
-  if (svcCount === 0) {
-    const findCat = db.prepare('SELECT id FROM categories WHERE slug = ?');
-    const insertSvc = db.prepare(`
-      INSERT INTO services (
-        category_id, title, slug, short_description, full_description,
-        objectives_json, target_audience, prerequisites, modules_json,
-        duration, format, level, price, price_mode, price_label,
-        next_session, image_url, cta_label, is_featured, is_active, sort_order,
-        views_count, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'Demander ce service', ?, 1, ?, 0, ?, ?)
-    `);
+  const svcCountRow = await db.get('SELECT COUNT(*) AS count FROM services');
+  if (Number(svcCountRow?.count || 0) === 0) {
     for (const s of SEED_SERVICES) {
-      const cat = findCat.get(s.category_slug);
-      insertSvc.run(
+      const cat = await db.get('SELECT id FROM categories WHERE slug = ?', s.category_slug);
+      await db.run(
+        `
+        INSERT INTO services (
+          category_id, title, slug, short_description, full_description,
+          objectives_json, target_audience, prerequisites, modules_json,
+          duration, format, level, price, price_mode, price_label,
+          next_session, image_url, cta_label, is_featured, is_active, sort_order,
+          views_count, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'Demander ce service', ?, 1, ?, 0, ?, ?)
+      `,
         cat ? cat.id : null,
         s.title,
         s.slug,
@@ -738,14 +823,19 @@ function seedInitialData(db) {
   }
 
   // Seed FAQ items only when table is empty
-  const faqCount = db.prepare('SELECT COUNT(*) AS count FROM faqs').get().count;
-  if (faqCount === 0) {
-    const insertFaq = db.prepare(`
-      INSERT INTO faqs (question, answer, is_active, sort_order, created_at)
-      VALUES (?, ?, 1, ?, ?)
-    `);
+  const faqCountRow = await db.get('SELECT COUNT(*) AS count FROM faqs');
+  if (Number(faqCountRow?.count || 0) === 0) {
     for (const f of SEED_FAQS) {
-      insertFaq.run(f.question, f.answer, f.sort_order, now);
+      await db.run(
+        `
+        INSERT INTO faqs (question, answer, is_active, sort_order, created_at)
+        VALUES (?, ?, 1, ?, ?)
+      `,
+        f.question,
+        f.answer,
+        f.sort_order,
+        now
+      );
     }
   }
 }

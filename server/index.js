@@ -16,7 +16,26 @@ const { createAdminRouter } = require('./routes/admin');
 const PORT = Number(process.env.PORT || 3080);
 const CLIENT_DIST = path.resolve(__dirname, '..', 'client', 'dist');
 
-const db = createDatabase();
+let dbInstance = null;
+let dbInitPromise = null;
+async function ensureDb() {
+  if (dbInstance) return dbInstance;
+  if (!dbInitPromise) {
+    dbInitPromise = createDatabase().then((instance) => {
+      dbInstance = instance;
+      return instance;
+    });
+  }
+  return dbInitPromise;
+}
+
+const db = {
+  get: async (sql, ...params) => (await ensureDb()).get(sql, ...params),
+  all: async (sql, ...params) => (await ensureDb()).all(sql, ...params),
+  run: async (sql, ...params) => (await ensureDb()).run(sql, ...params),
+  exec: async (sql) => (await ensureDb()).exec(sql),
+};
+
 const app = express();
 
 // Hide Express fingerprint
@@ -92,22 +111,30 @@ app.use((err, _req, res, _next) => {
 });
 
 // Cleanup expired sessions on boot and hourly
-function purgeExpiredSessions() {
+async function purgeExpiredSessions() {
   try {
-    db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(new Date().toISOString());
+    await db.run('DELETE FROM sessions WHERE expires_at <= ?', new Date().toISOString());
   } catch {
     // ignore
   }
 }
-purgeExpiredSessions();
+
 if (!process.env.VERCEL) {
+  purgeExpiredSessions();
   setInterval(purgeExpiredSessions, 60 * 60 * 1000).unref?.();
 }
 
 if (require.main === module) {
-  app.listen(PORT, '127.0.0.1', () => {
-    console.log(`MASTER LEARNING AGENCY running on http://localhost:${PORT}`);
-  });
+  ensureDb()
+    .then(() => {
+      app.listen(PORT, '127.0.0.1', () => {
+        console.log(`MASTER LEARNING AGENCY running on http://localhost:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('[db init error]', err);
+      process.exit(1);
+    });
 }
 
 module.exports = app;

@@ -81,6 +81,10 @@ function getClientIp(req) {
   return String(req.socket?.remoteAddress || 'unknown').slice(0, 64);
 }
 
+function asyncHandler(fn) {
+  return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+}
+
 const VALID_REQUEST_STATUSES = [
   'new',
   'in_review',
@@ -98,6 +102,7 @@ module.exports = {
   cleanMultiline,
   isValidEmail,
   isSafeUrl,
+  asyncHandler,
   safeJsonParse,
   parsePrice,
   parseIntSafe,
